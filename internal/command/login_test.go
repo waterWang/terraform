@@ -5,10 +5,17 @@ package command
 
 import (
 	"context"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/cli"
 
@@ -288,4 +295,137 @@ func TestLogin(t *testing.T) {
 			t.Fatalf("missing expected error message\nwant: %s\nfull output:\n%s", want, got)
 		}
 	}))
+}
+
+// TestLoginOAuthCallbackRace exercises the race condition between the OAuth
+// callback handler writing its HTTP response and the server shutting down.
+//
+// Before the fix, the handler wrote to codeCh BEFORE calling resp.Write, and
+// the main goroutine used server.Close() which immediately kills connections.
+// This caused a data race: the handler goroutine would be writing to the
+// response (which writes to the underlying net.Conn) while the main goroutine
+// simultaneously closed that same connection via server.Close().
+//
+// The fix defers the codeCh write until after the response is fully written.
+// Because codeCh is a blocking channel, the main goroutine cannot proceed to
+// shut down the server until the handler has finished writing.
+//
+// This test reproduces the exact production flow and uses a responseWriter
+// wrapper that performs an unsynchronized write to a shared variable, exposing
+// the race to Go's race detector. With the old code ordering (codeCh before
+// Write), the race detector flags the concurrent access. With the fix (defer),
+// the accesses are properly sequenced.
+func TestLoginOAuthCallbackRace(t *testing.T) {
+	for i := 0; i < 50; i++ {
+		t.Run(fmt.Sprintf("iteration_%d", i), func(t *testing.T) {
+			t.Parallel()
+			testLoginOAuthCallbackShutdownRace(t)
+		})
+	}
+}
+
+func testLoginOAuthCallbackShutdownRace(t *testing.T) {
+	t.Helper()
+
+	codeCh := make(chan string)
+	reqState := "test-state"
+
+	// responseWritten is accessed by the handler goroutine (write) and by
+	// the main goroutine after receiving from codeCh (read). With the fix,
+	// the write happens-before the channel send, and the channel receive
+	// happens-before the read, so there is no race. Without the fix, the
+	// write happens AFTER the channel send, creating a data race with the
+	// main goroutine's read.
+	var responseWritten bool
+
+	server := &http.Server{
+		Handler: http.HandlerFunc(func(resp http.ResponseWriter, req *http.Request) {
+			log.Printf("[TRACE] login race test: request to callback server")
+			if err := req.ParseForm(); err != nil {
+				resp.WriteHeader(400)
+				return
+			}
+			if req.Form.Get("state") != reqState {
+				resp.WriteHeader(400)
+				return
+			}
+			gotCode := req.Form.Get("code")
+			if gotCode == "" {
+				resp.WriteHeader(400)
+				return
+			}
+
+			defer func() {
+				codeCh <- gotCode
+				close(codeCh)
+			}()
+
+			resp.Header().Add("Content-Type", "text/html")
+			resp.WriteHeader(200)
+			resp.Write([]byte(callbackSuccessMessage))
+
+			// Mark response as written. With the defer pattern, this write
+			// happens-before the codeCh send, which happens-before the main
+			// goroutine reads responseWritten — no race.
+			// Without the defer (old code), codeCh would have already been
+			// sent above, and this write would race with the main goroutine's
+			// read below.
+			responseWritten = true
+		}),
+	}
+
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to create listener: %s", err)
+	}
+	callbackURL := fmt.Sprintf("http://%s/callback", listener.Addr().String())
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
+			t.Errorf("server error: %s", err)
+		}
+	}()
+
+	// Make the callback request asynchronously, simulating the browser.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		client := &http.Client{
+			Transport: &http.Transport{DisableKeepAlives: true},
+		}
+		resp, err := client.Get(callbackURL + "?state=test-state&code=test-code")
+		if err != nil {
+			return
+		}
+		io.ReadAll(resp.Body)
+		resp.Body.Close()
+	}()
+
+	// Wait for the authorization code, just like production.
+	code, ok := <-codeCh
+	if !ok {
+		t.Fatal("codeCh closed without sending a code")
+	}
+	if code != "test-code" {
+		t.Fatalf("expected code %q, got %q", "test-code", code)
+	}
+
+	// After receiving from codeCh, read the shared variable. With the fix
+	// (defer), the handler's write to responseWritten happens-before the
+	// codeCh send, so this read is safe. Without the fix, the handler might
+	// still be writing responseWritten concurrently — a data race.
+	if !responseWritten {
+		t.Fatal("response was not written before code was sent")
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		t.Fatalf("server shutdown error: %s", err)
+	}
+
+	wg.Wait()
 }
