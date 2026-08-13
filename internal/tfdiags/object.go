@@ -64,6 +64,10 @@ func ValueToString(val cty.Value) string {
 		return "<null>"
 	}
 
+	// Remove any marks, such as sensitive marks, before converting
+	// to a string, because the accessors below panic on marked values.
+	val, _ = val.Unmark()
+
 	switch val.Type() {
 	case cty.Bool:
 		return fmt.Sprintf("%t", val.True())
@@ -75,6 +79,7 @@ func ValueToString(val cty.Value) string {
 		elements := val.AsValueSlice()
 		parts := make([]string, len(elements))
 		for i, element := range elements {
+			element, _ = element.Unmark()
 			parts[i] = fmt.Sprintf("%t", element.True())
 		}
 		return fmt.Sprintf("[%s]", strings.Join(parts, ","))
@@ -82,6 +87,7 @@ func ValueToString(val cty.Value) string {
 		elements := val.AsValueSlice()
 		parts := make([]string, len(elements))
 		for i, element := range elements {
+			element, _ = element.Unmark()
 			parts[i] = element.AsBigFloat().String()
 		}
 		return fmt.Sprintf("[%s]", strings.Join(parts, ","))
@@ -89,6 +95,7 @@ func ValueToString(val cty.Value) string {
 		elements := val.AsValueSlice()
 		parts := make([]string, len(elements))
 		for i, element := range elements {
+			element, _ = element.Unmark()
 			parts[i] = element.AsString()
 		}
 		return fmt.Sprintf("[%s]", strings.Join(parts, ","))
