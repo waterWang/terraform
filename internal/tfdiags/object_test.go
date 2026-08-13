@@ -58,6 +58,13 @@ func Test_ObjectToString(t *testing.T) {
 			}),
 			expected: "null=<null>,string=hello",
 		},
+		{
+			name: "marked string",
+			value: cty.ObjectVal(map[string]cty.Value{
+				"zone_id": cty.StringVal("Z1234567890").Mark("sensitive"),
+			}),
+			expected: "zone_id=Z1234567890",
+		},
 	}
 
 	for _, tc := range testCases {
